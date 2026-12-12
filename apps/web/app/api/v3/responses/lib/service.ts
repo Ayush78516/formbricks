@@ -1,21 +1,21 @@
 import "server-only";
 import { prisma } from "@formbricks/database";
 import { Prisma } from "@formbricks/database/prisma";
-import { logger } from "@formbricks/logger";
 import type { TLinkedEmbeddedField } from "@formbricks/types/embedded-data-resolver";
 import { ResourceNotFoundError, UniqueConstraintError } from "@formbricks/types/errors";
 import { type TKeysetCursor, keysetOrderBy, keysetPagePredicate } from "@/app/api/v3/lib/keyset-cursor";
 import { transformQuestionsToBlocks } from "@/app/lib/api/survey-transformation";
 import { deleteDisplay } from "@/lib/display/service";
 import { inlineSurveyEmbeddedFields, selectSurveyEmbeddedDataLinks } from "@/lib/embedded-data/survey-fields";
-import { deleteResponsesInTransaction } from "@/lib/response/delete-responses";
+import {
+  deleteResponsesInTransaction,
+  drainResponseDeletionCleanupsBestEffort,
+  enqueueDeletedResponseCleanup,
+} from "@/lib/response/delete-responses";
 import type { TSurveyActorContext } from "@/lib/survey/visibility/actor-context";
 import { andVisibleSurveys, visibleSurveySqlPredicate } from "@/lib/survey/visibility/predicate";
-import { drainDeletionCleanups } from "@/modules/deletion-cleanup/lib/drain";
 import { enqueueResponsesDeletionCleanups } from "@/modules/deletion-cleanup/lib/enqueue";
 import { requestEmailAuditErasureRequired } from "@/modules/email/lib/email-audit-maintenance";
-import { deleteResponseFileUrls } from "@/modules/storage/lib/delete-response-files";
-import { collectResponseFileUrls, getSurveyUploadElementIds } from "@/modules/storage/utils";
 import type { TV3ResponsesFilter } from "./parse-v3-responses-list-query";
 
 /**
@@ -154,7 +154,7 @@ export async function deleteScopedResponse(
   responseId: string,
   { workspaceId }: TWorkspaceScope
 ): Promise<TDeletedResponse> {
-  let deleted: { row: TDeletedResponse; fileUrls: string[] };
+  let deleted: { row: TDeletedResponse; drainNowIds: string[] };
 
   try {
     deleted = await prisma.$transaction(async (tx) => {
@@ -193,39 +193,35 @@ export async function deleteScopedResponse(
       // default. Exposing it as an opt-in flag later is additive; making it unconditional now would be
       // an irreversible default no caller can decline.
 
-      // Read inside the transaction, deleted outside it.
-      return {
-        row: deletedRow,
-        fileUrls: collectResponseFileUrls(
-          deletedRow.data,
-          getSurveyUploadElementIds({ blocks: survey?.blocks, questions: survey?.questions }),
-          deletedRow.surveyId
-        ),
-      };
+      const { organizationId } = await tx.workspace.findUniqueOrThrow({
+        where: { id: workspaceId },
+        select: { organizationId: true },
+      });
+
+      const drainNowIds = await enqueueDeletedResponseCleanup(tx, {
+        responseId: deletedRow.id,
+        surveyId: deletedRow.surveyId,
+        data: deletedRow.data,
+        scope: {
+          organizationId,
+          workspaceId,
+          survey: { blocks: survey?.blocks, questions: survey?.questions },
+        },
+      });
+
+      return { row: deletedRow, drainNowIds };
     });
   } catch (error) {
     rethrowScopedPrismaError(error);
   }
 
-  const { row, fileUrls } = deleted;
+  const { row, drainNowIds } = deleted;
 
-  // Skipped rather than called with an empty list: nothing to do, and it keeps the storage call out of
-  // the common path. `workspaceId` is never `undefined` here — it came from the scope the caller was
-  // already authorized against — which matters because a falsy second argument makes
-  // `deleteResponseFileUrls` delete nothing and only emit a `logger.error`, failing silently.
-  if (fileUrls.length > 0) {
-    try {
-      await deleteResponseFileUrls(fileUrls, workspaceId);
-    } catch (error) {
-      // The row is already gone and the caller's request succeeded; orphaned objects are a
-      // storage-cleanup problem, not a reason to report a failed delete. Logged loudly so it is not
-      // invisible.
-      logger.error(
-        { err: error, responseId, workspaceId, fileCount: fileUrls.length },
-        "V3 response file cleanup failed"
-      );
-    }
-  }
+  await drainResponseDeletionCleanupsBestEffort(
+    drainNowIds,
+    { responseId, workspaceId },
+    "Deferred V3 deleted response's file cleanup to the drain job"
+  );
 
   return row;
 }
@@ -296,14 +292,11 @@ export async function deleteScopedResponses(
 
   const { drainNowIds, ...result } = outcome;
 
-  try {
-    await drainDeletionCleanups({ ids: drainNowIds });
-  } catch (error) {
-    logger.error(
-      { err: error, workspaceId, responseCount: result.deleted },
-      "Deferred deleted responses' file cleanup to the drain job"
-    );
-  }
+  await drainResponseDeletionCleanupsBestEffort(
+    drainNowIds,
+    { workspaceId, responseCount: result.deleted },
+    "Deferred deleted responses' file cleanup to the drain job"
+  );
 
   return result;
 }

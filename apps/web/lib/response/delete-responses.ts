@@ -1,5 +1,8 @@
 import "server-only";
 import type { Prisma } from "@formbricks/database/prisma";
+import { logger } from "@formbricks/logger";
+import { drainDeletionCleanups } from "@/modules/deletion-cleanup/lib/drain";
+import { enqueueResponsesDeletionCleanups } from "@/modules/deletion-cleanup/lib/enqueue";
 import { createEmptyUploadElementIds } from "@/modules/storage/survey-upload-elements";
 import { collectResponseFileUrls, getSurveyUploadElementIds } from "@/modules/storage/utils";
 
@@ -79,4 +82,69 @@ export const deleteResponsesInTransaction = async (
   }
 
   return { deleted: count, deletedIds, bySurvey: [...bySurvey.values()] };
+};
+
+export type TEnqueueDeletedResponseCleanupInput = {
+  responseId: string;
+  surveyId: string;
+  data: unknown;
+  /** When omitted, reads the survey and its workspace's `organizationId` inside `tx`. */
+  scope?: {
+    organizationId: string;
+    workspaceId: string;
+    survey: Parameters<typeof getSurveyUploadElementIds>[0];
+  };
+};
+
+/**
+ * Queue storage file and Hub cleanup rows inside a single-response delete transaction so a
+ * committed delete always retains its cleanup work (retried by the drain job) and a rolled-back
+ * delete queues nothing.
+ */
+export const enqueueDeletedResponseCleanup = async (
+  tx: Prisma.TransactionClient,
+  { responseId, surveyId, data, scope }: TEnqueueDeletedResponseCleanupInput
+): Promise<string[]> => {
+  let resolvedScope = scope;
+  if (!resolvedScope) {
+    const survey = await tx.survey.findUnique({
+      where: { id: surveyId },
+      select: {
+        blocks: true,
+        questions: true,
+        workspaceId: true,
+        workspace: { select: { organizationId: true } },
+      },
+    });
+    if (!survey) return [];
+    resolvedScope = {
+      organizationId: survey.workspace.organizationId,
+      workspaceId: survey.workspaceId,
+      survey: { blocks: survey.blocks, questions: survey.questions },
+    };
+  }
+
+  const fileUrls = collectResponseFileUrls(data, getSurveyUploadElementIds(resolvedScope.survey), surveyId);
+  const { drainNowIds } = await enqueueResponsesDeletionCleanups(tx, {
+    organizationId: resolvedScope.organizationId,
+    workspaceId: resolvedScope.workspaceId,
+    surveys: [{ surveyId, responseIds: [responseId], fileUrls }],
+  });
+  return drainNowIds;
+};
+
+/**
+ * Drain immediate cleanup rows (storage files) after the delete transaction commits. Never throws:
+ * the database row is already gone and any remaining rows stay queued for the drain job.
+ */
+export const drainResponseDeletionCleanupsBestEffort = async (
+  drainNowIds: readonly string[],
+  logContext: Record<string, unknown>,
+  message = "Deferred deleted response's file cleanup to the drain job"
+): Promise<void> => {
+  try {
+    await drainDeletionCleanups({ ids: drainNowIds });
+  } catch (error) {
+    logger.error({ err: error, ...logContext }, message);
+  }
 };

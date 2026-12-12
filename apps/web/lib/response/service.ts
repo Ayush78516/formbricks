@@ -15,18 +15,12 @@ import {
   ZClientResponseUpdateInput,
   ZResponseFilterCriteria,
 } from "@formbricks/types/responses";
-import { TSurvey } from "@formbricks/types/surveys/types";
 import { TTag } from "@formbricks/types/tags";
 import { getIsQuotasEnabled } from "@/modules/ee/license-check/lib/utils";
 import { reduceQuotaLimits } from "@/modules/ee/quotas/lib/quotas";
 import { requestEmailAuditErasureRequired } from "@/modules/email/lib/email-audit-maintenance";
-import { deleteResponseFileUrls } from "@/modules/storage/lib/delete-response-files";
 import { enqueueReplacedSignatureFileCleanup } from "@/modules/storage/lib/replaced-signature-files";
-import {
-  collectResponseFileUrls,
-  getSurveyUploadElementIds,
-  resolveStorageUrlsInObject,
-} from "@/modules/storage/utils";
+import { resolveStorageUrlsInObject } from "@/modules/storage/utils";
 import { getOrganizationIdFromWorkspaceId } from "@/modules/survey/lib/organization";
 import { getOrganizationBilling } from "@/modules/survey/lib/survey";
 import { ITEMS_PER_PAGE } from "../constants";
@@ -35,6 +29,7 @@ import { getOrganization } from "../organization/service";
 import { getSurvey } from "../survey/service";
 import { convertToCsv, convertToXlsxBuffer } from "../utils/file-conversion";
 import { validateInputs } from "../utils/validate";
+import { drainResponseDeletionCleanupsBestEffort, enqueueDeletedResponseCleanup } from "./delete-responses";
 import { getSurveyFilteringValues } from "./filtering-values";
 import { withoutNotShownAnswers } from "./not-shown-answers";
 import { TResponseCursor, ZResponseCursor, whereAfterResponseCursor } from "./pagination";
@@ -688,19 +683,13 @@ export const updateResponse = async (
   }
 };
 
-const findAndDeleteUploadedFilesInResponse = async (response: TResponse, survey: TSurvey): Promise<void> => {
-  const fileUrls = collectResponseFileUrls(response.data, getSurveyUploadElementIds(survey), survey.id);
-
-  await deleteResponseFileUrls(fileUrls, survey.workspaceId);
-};
-
 export const deleteResponse = async (
   responseId: string,
   decrementQuotas: boolean = false
 ): Promise<TResponse> => {
   validateInputs([responseId, ZId]);
   try {
-    const txResponse = await prisma.$transaction(async (tx) => {
+    const { response: txResponse, drainNowIds } = await prisma.$transaction(async (tx) => {
       const responsePrisma = await tx.response.delete({
         where: {
           id: responseId,
@@ -741,14 +730,16 @@ export const deleteResponse = async (
 
       await requestEmailAuditErasureRequired({ responseId }, tx);
 
-      return response;
+      const drainNowIds = await enqueueDeletedResponseCleanup(tx, {
+        responseId: response.id,
+        surveyId: response.surveyId,
+        data: response.data,
+      });
+
+      return { response, drainNowIds };
     });
 
-    const survey = await getSurvey(txResponse.surveyId);
-
-    if (survey) {
-      await findAndDeleteUploadedFilesInResponse(txResponse, survey);
-    }
+    await drainResponseDeletionCleanupsBestEffort(drainNowIds, { responseId });
 
     return txResponse;
   } catch (error) {
