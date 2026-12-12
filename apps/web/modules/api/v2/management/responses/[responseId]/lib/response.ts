@@ -7,10 +7,12 @@ import { Result, err, ok } from "@formbricks/types/error-handlers";
 import { ValidationError } from "@formbricks/types/errors";
 import { TResponse } from "@formbricks/types/responses";
 import { getDisplayForResponseValidation } from "@/lib/display/service";
+import {
+  drainResponseDeletionCleanupsBestEffort,
+  enqueueDeletedResponseCleanup,
+} from "@/lib/response/delete-responses";
 import { normalizeResponseLanguage } from "@/lib/response/utils";
 import { deleteDisplay } from "@/modules/api/v2/management/responses/[responseId]/lib/display";
-import { getSurveyQuestions } from "@/modules/api/v2/management/responses/[responseId]/lib/survey";
-import { findAndDeleteUploadedFilesInResponse } from "@/modules/api/v2/management/responses/[responseId]/lib/utils";
 import { ZResponseUpdateSchema } from "@/modules/api/v2/management/responses/[responseId]/types/responses";
 import { ApiErrorResponseV2 } from "@/modules/api/v2/types/api-error";
 import {
@@ -99,10 +101,15 @@ export const getResponseForPipeline = async (
 
 export const deleteResponse = async (responseId: string): Promise<Result<Response, ApiErrorResponseV2>> => {
   try {
-    const deletedResponse = await prisma.$transaction(async (tx) => {
+    const { deletedResponse, drainNowIds } = await prisma.$transaction(async (tx) => {
       const response = await tx.response.delete({ where: { id: responseId } });
       await requestEmailAuditErasureRequired({ responseId }, tx);
-      return response;
+      const drainNowIds = await enqueueDeletedResponseCleanup(tx, {
+        responseId: response.id,
+        surveyId: response.surveyId,
+        data: response.data,
+      });
+      return { deletedResponse: response, drainNowIds };
     });
 
     if (deletedResponse.displayId) {
@@ -111,18 +118,8 @@ export const deleteResponse = async (responseId: string): Promise<Result<Respons
         return deleteDisplayResult;
       }
     }
-    const surveyQuestionsResult = await getSurveyQuestions(deletedResponse.surveyId);
 
-    if (!surveyQuestionsResult.ok) {
-      return { ok: false, error: surveyQuestionsResult.error as ApiErrorResponseV2 };
-    }
-
-    await findAndDeleteUploadedFilesInResponse(
-      deletedResponse.data,
-      surveyQuestionsResult.data,
-      deletedResponse.surveyId,
-      surveyQuestionsResult.data.workspaceId
-    );
+    await drainResponseDeletionCleanupsBestEffort(drainNowIds, { responseId });
 
     return ok(deletedResponse);
   } catch (error) {
