@@ -92,15 +92,8 @@ const SCOPE = { workspaceId: "ws_1" };
 const runTransaction = (result: unknown, survey: unknown = { blocks: [], questions: [] }) => {
   mockTxDelete.mockResolvedValue(result);
   mockTxSurvey.mockResolvedValue(survey);
-  mockTxWorkspace.mockResolvedValue({ organizationId: "org_1" });
-  mockEnqueue.mockResolvedValue({ drainNowIds: [] });
-  mockDrain.mockResolvedValue({ done: 0, again: 0, failed: 0 });
   mockTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) =>
-    fn({
-      response: { delete: mockTxDelete },
-      survey: { findUnique: mockTxSurvey },
-      workspace: { findUniqueOrThrow: mockTxWorkspace },
-    })
+    fn({ response: { delete: mockTxDelete }, survey: { findUnique: mockTxSurvey } })
   );
 };
 
@@ -149,8 +142,7 @@ describe("deleteScopedResponse", () => {
     vi.mocked(requestEmailAuditErasureRequired).mockRejectedValueOnce(new Error("audit unavailable"));
 
     await expect(deleteScopedResponse(RESPONSE_ID, SCOPE)).rejects.toThrow("audit unavailable");
-    expect(mockEnqueue).not.toHaveBeenCalled();
-    expect(mockDrain).not.toHaveBeenCalled();
+    expect(mockDeleteFiles).not.toHaveBeenCalled();
   });
 
   /**
@@ -263,95 +255,68 @@ describe("deleteScopedResponse", () => {
   });
 
   /**
-   * Files and Hub records go through the cleanup queue, written in the delete's own transaction: a
-   * delete that commits always gets its cleanup, retried until done. Only the files are drained at once.
+   * Ordering, asserted rather than assumed: inside the transaction a rollback would leave a live
+   * response pointing at deleted objects. Both existing delete paths order it this way.
    */
-  test("queues files and Hub records in the delete's transaction, then drains immediate files", async () => {
+  test("removes stored files only after the transaction commits", async () => {
     const order: string[] = [];
-    const singleTx = {
-      response: { delete: mockTxDelete },
-      survey: { findUnique: mockTxSurvey },
-      workspace: { findUniqueOrThrow: mockTxWorkspace },
-    };
     mockTxDelete.mockResolvedValue(deletedRow({ data: { screenshots: ["https://s/a.png"] } }));
     mockTxSurvey.mockResolvedValue({ blocks: [], questions: [] });
-    mockTxWorkspace.mockResolvedValue({ organizationId: "org_1" });
-    mockEnqueue.mockImplementation(async () => {
-      order.push("enqueue");
-      return { drainNowIds: ["cln_1"] };
-    });
     mockTransaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => {
-      const out = await fn(singleTx);
+      const out = await fn({ response: { delete: mockTxDelete }, survey: { findUnique: mockTxSurvey } });
       order.push("commit");
       return out;
     });
-    mockDrain.mockImplementation(async () => void order.push("drain"));
+    mockDeleteFiles.mockImplementation(async () => void order.push("files"));
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(order).toStrictEqual(["enqueue", "commit", "drain"]);
-    expect(mockTxWorkspace).toHaveBeenCalledWith({ where: { id: "ws_1" }, select: { organizationId: true } });
-    expect(mockEnqueue).toHaveBeenCalledWith(singleTx, {
-      organizationId: "org_1",
-      workspaceId: "ws_1",
-      surveys: [{ surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: ["https://s/a.png"] }],
-    });
-    expect(mockDrain).toHaveBeenCalledWith({ ids: ["cln_1"] });
-    expect(mockDeleteFiles).not.toHaveBeenCalled();
+    expect(order).toStrictEqual(["commit", "files"]);
+    expect(mockDeleteFiles).toHaveBeenCalledWith(["https://s/a.png"], "ws_1");
   });
 
   // The answer of an upload element since deleted from the survey sits under an id no longer in the set.
   // Its key is filed under the response's own survey, which is what makes it this delete's to remove.
-  test("queues an upload left by a removed element of the response's own survey", async () => {
+  test("removes an upload left by a removed element of the response's own survey", async () => {
     const ownFile = "/storage/ws_1/private/surveys/svy_1/elements/removed/a.png";
     runTransaction(deletedRow({ data: { removed: [ownFile] } }));
-    mockEnqueue.mockResolvedValue({ drainNowIds: ["cln_1"] });
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(mockEnqueue.mock.calls[0][1].surveys).toStrictEqual([
-      { surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: [ownFile] },
-    ]);
-    expect(mockDrain).toHaveBeenCalledWith({ ids: ["cln_1"] });
+    expect(mockDeleteFiles).toHaveBeenCalledWith([ownFile], "ws_1");
   });
 
   // A Signature answer is one URL string (ADR 0023); the element id decides it is a delete target.
-  test("queues the signature image of the response's own survey and element", async () => {
+  test("removes the signature image of the response's own survey and element", async () => {
     const ownSignature = "/storage/ws_1/private/surveys/svy_1/elements/signature/s--fid--abc.png";
     runTransaction(deletedRow({ data: { signature: ownSignature } }));
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(mockEnqueue.mock.calls[0][1].surveys).toStrictEqual([
-      { surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: [ownSignature] },
-    ]);
+    expect(mockDeleteFiles).toHaveBeenCalledWith([ownSignature], "ws_1");
   });
 
-  test("queues the signature image left by an element since deleted from the survey", async () => {
+  test("removes the signature image left by an element since deleted from the survey", async () => {
     const orphan = "/storage/ws_1/private/surveys/svy_1/elements/removed-signature/s--fid--abc.png";
     runTransaction(deletedRow({ data: { "removed-signature": orphan } }));
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(mockEnqueue.mock.calls[0][1].surveys).toStrictEqual([
-      { surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: [orphan] },
-    ]);
+    expect(mockDeleteFiles).toHaveBeenCalledWith([orphan], "ws_1");
   });
 
   // Changing a Signature to Free text keeps the id, so the PNG sits under a live text element and is
   // still this response's to remove.
-  test("queues the signature image of an element since retyped to Free text", async () => {
+  test("removes the signature image of an element since retyped to Free text", async () => {
     const retyped = "/storage/ws_1/private/surveys/svy_1/elements/text/s--fid--abc.png";
     runTransaction(deletedRow({ data: { text: retyped } }));
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(mockEnqueue.mock.calls[0][1].surveys).toStrictEqual([
-      { surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: [retyped] },
-    ]);
+    expect(mockDeleteFiles).toHaveBeenCalledWith([retyped], "ws_1");
   });
 
-  test("never queues a signature URL from another survey or element, or one pasted into another text answer", async () => {
+  test("never removes a signature URL from another survey or element, or one pasted into another text answer", async () => {
     runTransaction(
       deletedRow({
         data: {
@@ -363,41 +328,30 @@ describe("deleteScopedResponse", () => {
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(mockEnqueue.mock.calls[0][1].surveys).toStrictEqual([
-      { surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: [] },
-    ]);
+    expect(mockDeleteFiles).not.toHaveBeenCalled();
   });
 
-  test("queues only Hub cleanup with empty fileUrls when the response held no files", async () => {
+  test("does not call storage at all when the response held no files", async () => {
     runTransaction(deletedRow());
 
     await deleteScopedResponse(RESPONSE_ID, SCOPE);
 
-    expect(mockEnqueue.mock.calls[0][1].surveys).toStrictEqual([
-      { surveyId: "svy_1", responseIds: [RESPONSE_ID], fileUrls: [] },
-    ]);
-    expect(mockDrain).toHaveBeenCalledWith({ ids: [] });
+    // Not a correctness requirement — with a real workspace id an empty list is a harmless no-op — so
+    // this pins the intent rather than a hazard: a response with no uploads must not reach storage at
+    // all, which keeps the S3 client off the common path.
     expect(mockDeleteFiles).not.toHaveBeenCalled();
   });
 
   /**
-   * A failed drain must not report a failed delete: the row is already gone and the caller's
-   * request succeeded. Remaining rows stay queued for the drain job.
+   * A failed file cleanup must not report a failed delete: the row is already gone and the caller's
+   * request succeeded. Orphaned objects are a storage problem, logged loudly. The audit row still comes
+   * back — the delete happened, so the trail must record it even though cleanup did not finish.
    */
-  test("still succeeds when draining the files fails, and still returns the audit row", async () => {
+  test("still succeeds when storage cleanup fails, and still returns the audit row", async () => {
     runTransaction(deletedRow({ data: { screenshots: ["https://s/a.png"] } }));
-    mockEnqueue.mockResolvedValue({ drainNowIds: ["cln_1"] });
-    mockDrain.mockRejectedValue(new Error("storage down"));
+    mockDeleteFiles.mockRejectedValue(new Error("storage down"));
 
     await expect(deleteScopedResponse(RESPONSE_ID, SCOPE)).resolves.toMatchObject({ id: RESPONSE_ID });
-  });
-
-  test("rolls back with nothing deleted when queueing the cleanup fails", async () => {
-    runTransaction(deletedRow());
-    mockEnqueue.mockRejectedValue(new Error("insert failed"));
-
-    await expect(deleteScopedResponse(RESPONSE_ID, SCOPE)).rejects.toThrow("insert failed");
-    expect(mockDrain).not.toHaveBeenCalled();
   });
 
   /**

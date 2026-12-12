@@ -1,23 +1,7 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
-import { logger } from "@formbricks/logger";
-import { drainDeletionCleanups } from "@/modules/deletion-cleanup/lib/drain";
-import { enqueueResponsesDeletionCleanups } from "@/modules/deletion-cleanup/lib/enqueue";
+import { describe, expect, test, vi } from "vitest";
 import { collectResponseFileUrls, getSurveyUploadElementIds } from "@/modules/storage/utils";
-import {
-  deleteResponsesInTransaction,
-  drainResponseDeletionCleanupsBestEffort,
-  enqueueDeletedResponseCleanup,
-} from "./delete-responses";
+import { deleteResponsesInTransaction } from "./delete-responses";
 
-vi.mock("@formbricks/logger", () => ({
-  logger: { error: vi.fn() },
-}));
-vi.mock("@/modules/deletion-cleanup/lib/enqueue", () => ({
-  enqueueResponsesDeletionCleanups: vi.fn(),
-}));
-vi.mock("@/modules/deletion-cleanup/lib/drain", () => ({
-  drainDeletionCleanups: vi.fn(),
-}));
 vi.mock("@/modules/storage/utils", () => ({
   getSurveyUploadElementIds: vi.fn(),
   collectResponseFileUrls: vi.fn(),
@@ -77,112 +61,5 @@ describe("deleteResponsesInTransaction", () => {
     });
     expect(tx.response.deleteMany).not.toHaveBeenCalled();
     expect(tx.display.deleteMany).not.toHaveBeenCalled();
-  });
-});
-
-describe("enqueueDeletedResponseCleanup", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.mocked(getSurveyUploadElementIds).mockReturnValue({
-      fileUpload: new Set(["upload"]),
-      signature: new Set(),
-    });
-    vi.mocked(collectResponseFileUrls).mockReturnValue(["https://files/a.png"]);
-    vi.mocked(enqueueResponsesDeletionCleanups).mockResolvedValue({ drainNowIds: ["cln-1"] });
-  });
-
-  test("reads the survey and organization from tx when scope is omitted and enqueues cleanup", async () => {
-    const tx = {
-      survey: {
-        findUnique: vi.fn().mockResolvedValue({
-          blocks: [],
-          questions: [],
-          workspaceId: "clwsp",
-          workspace: { organizationId: "clorg" },
-        }),
-      },
-    };
-
-    await expect(
-      enqueueDeletedResponseCleanup(tx as never, {
-        responseId: "r1",
-        surveyId: "s1",
-        data: { upload: ["https://files/a.png"] },
-      })
-    ).resolves.toEqual(["cln-1"]);
-
-    expect(tx.survey.findUnique).toHaveBeenCalledWith({
-      where: { id: "s1" },
-      select: {
-        blocks: true,
-        questions: true,
-        workspaceId: true,
-        workspace: { select: { organizationId: true } },
-      },
-    });
-    expect(enqueueResponsesDeletionCleanups).toHaveBeenCalledWith(tx, {
-      organizationId: "clorg",
-      workspaceId: "clwsp",
-      surveys: [{ surveyId: "s1", responseIds: ["r1"], fileUrls: ["https://files/a.png"] }],
-    });
-  });
-
-  test("uses the provided scope without querying tx.survey again", async () => {
-    const tx = { survey: { findUnique: vi.fn() } };
-
-    await expect(
-      enqueueDeletedResponseCleanup(tx as never, {
-        responseId: "r1",
-        surveyId: "s1",
-        data: { upload: ["https://files/a.png"] },
-        scope: { organizationId: "clorg", workspaceId: "clwsp", survey: { blocks: [], questions: [] } },
-      })
-    ).resolves.toEqual(["cln-1"]);
-
-    expect(tx.survey.findUnique).not.toHaveBeenCalled();
-    expect(enqueueResponsesDeletionCleanups).toHaveBeenCalledWith(tx, {
-      organizationId: "clorg",
-      workspaceId: "clwsp",
-      surveys: [{ surveyId: "s1", responseIds: ["r1"], fileUrls: ["https://files/a.png"] }],
-    });
-  });
-
-  test("returns an empty list when the survey no longer exists", async () => {
-    const tx = { survey: { findUnique: vi.fn().mockResolvedValue(null) } };
-
-    await expect(
-      enqueueDeletedResponseCleanup(tx as never, { responseId: "r1", surveyId: "s1", data: {} })
-    ).resolves.toEqual([]);
-
-    expect(enqueueResponsesDeletionCleanups).not.toHaveBeenCalled();
-  });
-});
-
-describe("drainResponseDeletionCleanupsBestEffort", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  test("drains immediate cleanup rows", async () => {
-    vi.mocked(drainDeletionCleanups).mockResolvedValue({ done: 1, again: 0, failed: 0 });
-
-    await drainResponseDeletionCleanupsBestEffort(["cln-1"], { responseId: "r1" });
-
-    expect(drainDeletionCleanups).toHaveBeenCalledWith({ ids: ["cln-1"] });
-    expect(logger.error).not.toHaveBeenCalled();
-  });
-
-  test("logs and suppresses errors when immediate drain fails", async () => {
-    const error = new Error("storage down");
-    vi.mocked(drainDeletionCleanups).mockRejectedValue(error);
-
-    await expect(
-      drainResponseDeletionCleanupsBestEffort(["cln-1"], { responseId: "r1" })
-    ).resolves.toBeUndefined();
-
-    expect(logger.error).toHaveBeenCalledWith(
-      { err: error, responseId: "r1" },
-      "Deferred deleted response's file cleanup to the drain job"
-    );
   });
 });
